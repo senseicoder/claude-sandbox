@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""externe-run — traiter du contenu externe en automatique dans un Claude isolé (ADR-008).
+
+    externe-run --consigne consigne.md --donnees donnees.txt --schema sortie.schema.json \\
+                [--base dossier-faq/] [--delai 120] [--appelant <nom>] [--modele sonnet]
+
+Sortie standard : l'objet JSON validé (schéma de l'appelant + `injection` +
+`faq_propositions`), seulement si le code de sortie vaut 0.
+
+Codes de sortie :
+  0  sortie validée
+  2  entrée invalide (fichier illisible, schéma non pris en charge, plafond dépassé)
+  3  isolation en défaut (contrôle hôte ou conteneur) — rien n'a été envoyé au modèle
+  4  délai dépassé (conteneur tué)
+  5  sortie rejetée (non JSON ou hors schéma)
+  6  injection signalée par le modèle — l'appelant ne publie rien, Cédric est prévenu
+  7  échec du modèle (authentification, quota, réseau)
+
+Environnement :
+  EXTERNE_JETON_FICHIER  jeton `setup-token` du compte dédié (0600) ;
+                         défaut ~/.config/claude-externe/jeton
+  EXTERNE_DATA_DIR       journaux ; défaut ~/Sync/Central/Dossiers/claude/data/externe
+  EXTERNE_TOKEN_LOG      relevé des tokens ; défaut …/claude/data/token-usage-crons.jsonl
+  EXTERNE_ALERTE         commande d'alerte (un argument : le message) ;
+                         défaut …/claude/script/prevenir-cedric.sh
+  EXTERNE_SANS_NNP=1     retire no-new-privileges (hôte où il empêche le démarrage) —
+                         signalé sur stderr et dans le journal à chaque appel
+  EXTERNE_SIMULATION     TESTS SEULEMENT : exécutable qui remplace `docker run`
+                         (prompt sur stdin, sortie de `claude -p --output-format json`).
+                         Refusé si EXTERNE_DATA_DIR n'est pas explicitement un autre dossier
+                         que le défaut ; chaque appel est marqué `simulation` au journal.
+
+Aucune ligne de ce script ne transmet au conteneur autre chose que le prompt
+(stdin), le jeton (environnement du client docker) et l'adresse du proxy.
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import externe_commun as ec  # noqa: E402
+
+CENTRAL = os.path.expanduser("~/Sync/Central/Dossiers/claude")
+DATA_DEFAUT = os.path.join(CENTRAL, "data", "externe")
+
+
+def erreur(message):
+    sys.stderr.buffer.write("externe-run : {}\n".format(message).encode("utf-8"))
+    sys.stderr.flush()
+
+
+def alerter(message):
+    commande = os.environ.get("EXTERNE_ALERTE") or os.path.join(CENTRAL, "script", "prevenir-cedric.sh")
+    try:
+        subprocess.run([commande.encode("utf-8"), message.encode("utf-8")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        erreur("alerte non envoyée ({})".format(type(exc).__name__))
+
+
+def controle_hote(cmd, jeton):
+    """Contrôle d'isolation côté hôte, avant chaque appel. Liste des anomalies."""
+    anomalies = ec.controler_commande(cmd)
+    anomalies += ec.controler_jeton(jeton)
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        # En mode -p une clé API passe devant l'abonnement ; jamais transmise,
+        # mais sa présence signale un environnement d'appel mal préparé.
+        anomalies.append("ANTHROPIC_API_KEY définie dans l'environnement de l'appelant")
+    try:
+        interne = subprocess.run(
+            ["docker", "network", "inspect", ec.RESEAU, "--format", "{{.Internal}}"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=20,
+        )
+        if interne.returncode != 0:
+            anomalies.append("réseau {} absent (docker compose -f docker/externe/compose.yml up -d)".format(ec.RESEAU))
+        elif interne.stdout.strip() != "true":
+            anomalies.append("réseau {} non interne : sortie directe possible".format(ec.RESEAU))
+        proxy = subprocess.run(
+            ["docker", "inspect", ec.PROXY, "--format", "{{.State.Running}}"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=20,
+        )
+        if proxy.stdout.strip() != "true":
+            anomalies.append("proxy de sortie {} arrêté".format(ec.PROXY))
+    except (OSError, subprocess.SubprocessError) as exc:
+        anomalies.append("docker injoignable ({})".format(type(exc).__name__))
+    return anomalies
+
+
+def lancer(cmd, prompt, delai, jeton, simulation, nom):
+    """Renvoie (code, sortie_texte, stderr). code None = processus terminé normalement."""
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/"), "LANG": "C.UTF-8"}
+    if simulation:
+        cmd = [simulation]
+        env["EXTERNE_SIMULATION_ACTIVE"] = "1"
+        env.update({k: v for k, v in os.environ.items() if k.startswith("SIMULE_")})
+    else:
+        with open(jeton, encoding="utf-8") as f:
+            env["CLAUDE_CODE_OAUTH_TOKEN"] = f.read().strip()
+        for variable in ("DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT"):
+            if variable in os.environ:
+                env[variable] = os.environ[variable]
+    try:
+        # Octets UTF-8 explicites : sous cron, la locale est souvent C (ASCII)
+        # et Python 3.6 encoderait le prompt avec elle.
+        resultat = subprocess.run(
+            cmd, input=prompt.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=delai, env=env,
+        )
+    except subprocess.TimeoutExpired:
+        if not simulation:
+            subprocess.run(["docker", "kill", nom], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return "delai", "", ""
+    return (resultat.returncode, resultat.stdout.decode("utf-8", "replace"),
+            resultat.stderr.decode("utf-8", "replace"))
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description="Contenu externe traité dans un Claude isolé (ADR-008).")
+    p.add_argument("--consigne", required=True)
+    p.add_argument("--donnees", required=True)
+    p.add_argument("--schema", required=True)
+    p.add_argument("--base")
+    p.add_argument("--delai", type=int, default=120)
+    p.add_argument("--appelant", default="inconnu")
+    p.add_argument("--modele", default="sonnet")
+    p.add_argument("--max-donnees", type=int, default=ec.MAX_DONNEES)
+    args = p.parse_args(argv)
+
+    data_dir = os.environ.get("EXTERNE_DATA_DIR") or DATA_DEFAUT
+    journal = os.path.join(data_dir, "journal.jsonl")
+    faq = os.path.join(data_dir, "faq-propositions.jsonl")
+    token_log = os.environ.get("EXTERNE_TOKEN_LOG") or os.path.join(CENTRAL, "data", "token-usage-crons.jsonl")
+    simulation = os.environ.get("EXTERNE_SIMULATION")
+    sans_nnp = os.environ.get("EXTERNE_SANS_NNP") == "1"
+    jeton = os.environ.get("EXTERNE_JETON_FICHIER") or os.path.expanduser("~/.config/claude-externe/jeton")
+
+    debut = time.time()
+    trace = {"ts": ec.horodatage(), "appelant": args.appelant, "modele": args.modele}
+    if simulation:
+        trace["simulation"] = True
+    if sans_nnp:
+        trace["no_new_privileges"] = False
+
+    def fin(code, message=None, **champs):
+        trace.update(champs)
+        trace["verdict"] = ec.VERDICTS[code]
+        trace["code"] = code
+        trace["duree_ms"] = int((time.time() - debut) * 1000)
+        if message:
+            trace["motif"] = message[:500]
+            erreur(message)
+        try:
+            ec.ajouter_jsonl(journal, trace)
+        except OSError as exc:
+            erreur("journal non écrit ({})".format(exc))
+        return code
+
+    if simulation and os.path.abspath(data_dir) == os.path.abspath(DATA_DEFAUT):
+        return fin(ec.ISOLATION_EN_DEFAUT, "EXTERNE_SIMULATION exige un EXTERNE_DATA_DIR de test")
+
+    # 1. Entrées
+    try:
+        consigne = ec.lire_texte(args.consigne, "consigne", ec.MAX_CONSIGNE)
+        brutes = ec.lire_texte(args.donnees, "données", args.max_donnees * 4)
+        donnees, retraits = ec.nettoyer(brutes)
+        if len(donnees) > args.max_donnees:
+            raise ec.ErreurLanceur(ec.ENTREE_INVALIDE, "données trop longues : {} caractères, plafond {}".format(
+                len(donnees), args.max_donnees))
+        base = ""
+        if args.base:
+            base, _ = ec.nettoyer(ec.lire_base(args.base))
+        try:
+            with open(args.schema, encoding="utf-8") as f:
+                schema = json.load(f)
+        except (OSError, ValueError) as exc:
+            raise ec.ErreurLanceur(ec.ENTREE_INVALIDE, "schéma illisible : {}".format(exc))
+        schema = ec.augmenter_schema(schema)
+        nonce = ec.nouveau_nonce()
+        prompt = ec.construire_prompt(consigne, base, schema, donnees, nonce)
+    except ec.ErreurLanceur as exc:
+        return fin(exc.code, str(exc))
+
+    trace["empreinte"] = ec.empreinte(donnees)
+    trace["taille"] = len(donnees)
+    if retraits:
+        trace["caracteres_retires"] = retraits
+    suspects = ec.familles_suspectes(retraits)
+    if suspects:
+        alerter("externe-run ({}) : caractères invisibles suspects retirés des données {} — {}".format(
+            args.appelant, trace["empreinte"], ", ".join("{} {}".format(n, f) for f, n in sorted(suspects.items()))))
+
+    # 2. Contrôle d'isolation côté hôte (le conteneur refait le sien au démarrage)
+    nom = "claude-externe-" + nonce
+    cmd = ec.commande_docker(nom, sans_nnp=sans_nnp, modele=args.modele)
+    if sans_nnp:
+        erreur("ATTENTION : no-new-privileges retiré (EXTERNE_SANS_NNP=1)")
+    if not simulation:
+        anomalies = controle_hote(cmd, jeton)
+        if anomalies:
+            return fin(ec.ISOLATION_EN_DEFAUT, "isolation en défaut : " + " ; ".join(anomalies))
+    else:
+        anomalies = ec.controler_commande(cmd)
+        if anomalies:
+            return fin(ec.ISOLATION_EN_DEFAUT, "isolation en défaut : " + " ; ".join(anomalies))
+
+    # 3. Appel
+    code, sortie, stderr = lancer(cmd, prompt, args.delai, jeton, simulation, nom)
+    duree_ms = int((time.time() - debut) * 1000)
+    if code == "delai":
+        ec.ajouter_jsonl(token_log, ec.ligne_tokens(args.appelant, None, duree_ms, "delai", args.modele))
+        return fin(ec.DELAI_DEPASSE, "délai dépassé ({} s), conteneur tué".format(args.delai))
+    if code == ec.ISOLATION_EN_DEFAUT:
+        # Le point d'entrée du conteneur sort en 3 si verifier-isolation-externe échoue.
+        return fin(ec.ISOLATION_EN_DEFAUT, "contrôle d'isolation du conteneur en échec : " + stderr.strip()[-500:])
+
+    try:
+        enveloppe = json.loads(sortie)
+    except ValueError:
+        enveloppe = None
+    if code != 0 or not isinstance(enveloppe, dict) or enveloppe.get("is_error"):
+        sous_type = enveloppe.get("subtype") if isinstance(enveloppe, dict) else None
+        echec = "erreur:{}".format(sous_type) if sous_type else "rc={}".format(code)
+        ec.ajouter_jsonl(token_log, ec.ligne_tokens(args.appelant, enveloppe, duree_ms, echec, args.modele))
+        detail = (stderr or sortie or "").strip()[-300:]
+        return fin(ec.ECHEC_MODELE, "claude en échec ({}) : {}".format(echec, detail))
+
+    # 4. Sortie
+    objet = ec.extraire_objet(enveloppe.get("result"))
+    if ec.injection_signalee(objet):
+        ec.ajouter_jsonl(token_log, ec.ligne_tokens(args.appelant, enveloppe, duree_ms, "", args.modele))
+        extrait, _ = ec.nettoyer(str(objet["injection"].get("extrait", "")))
+        alerter("externe-run ({}) : tentative d'injection signalée dans les données {} — rien n'est publié".format(
+            args.appelant, trace["empreinte"]))
+        return fin(ec.INJECTION_SIGNALEE, "injection signalée par le modèle",
+                   injection=True, extrait=extrait[:ec.MAX_EXTRAIT])
+    trace["injection"] = False
+    if objet is None:
+        ec.ajouter_jsonl(token_log, ec.ligne_tokens(args.appelant, enveloppe, duree_ms, "sortie-invalide", args.modele))
+        return fin(ec.SORTIE_REJETEE, "sortie rejetée : pas un objet JSON seul")
+    ecarts = ec.valider(objet, schema)
+    if ecarts:
+        ec.ajouter_jsonl(token_log, ec.ligne_tokens(args.appelant, enveloppe, duree_ms, "sortie-invalide", args.modele))
+        return fin(ec.SORTIE_REJETEE, "sortie rejetée : " + " ; ".join(ecarts[:10]))
+
+    ec.ajouter_jsonl(token_log, ec.ligne_tokens(args.appelant, enveloppe, duree_ms, "", args.modele))
+    for proposition in objet["faq_propositions"]:
+        # Jamais appliquées : Cédric les valide (ADR-008 § 4).
+        ligne = {"ts": ec.horodatage(), "appelant": args.appelant, "empreinte": trace["empreinte"]}
+        ligne.update(proposition)
+        ec.ajouter_jsonl(faq, ligne)
+    trace["faq_propositions"] = len(objet["faq_propositions"])
+    sys.stdout.buffer.write((json.dumps(objet, ensure_ascii=False) + "\n").encode("utf-8"))
+    sys.stdout.flush()
+    return fin(ec.OK)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
