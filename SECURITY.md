@@ -138,6 +138,16 @@ ce qu'une telle instance peut faire sur le système hôte.
 
 ---
 
+### ✅ Contenu externe traité en automatique (lanceur `externe-run`, ADR-008)
+
+**Risque** : un traitement automatique (cron, `claude -p` lancé par un script) reçoit un texte de tiers qui contient une injection de prompt. Lancé sur l'hôte avec un profil Juiz, le modèle trompé aurait accès à ce profil (CLAUDE.md, mémoire, MCP) et à des outils de lecture.
+
+**Mécanisme** : `scripts/externe-run`. Conteneur éphémère sans aucun montage de l'hôte, sans outil ni MCP ni contexte (`--safe-mode`, `env -i`), compte Claude dédié, réseau interne `claude-externe-net` dont la seule sortie est un proxy vers l'API Anthropic, limites de mémoire, de CPU, de processus et de durée. Contrôle d'isolation à **chaque appel**, côté hôte et dans le conteneur : un montage interdit ou une option manquante = refus, rien n'est envoyé. Données nettoyées des caractères invisibles et placées entre délimiteurs à nonce aléatoire ; sortie validée contre le schéma de l'appelant ; signalement d'injection par le modèle → alerte et rien de publié.
+
+**Résiduel** : le modèle peut être trompé dans les limites du schéma de sortie (résumé biaisé, mauvaise catégorie), ou ne pas signaler une tentative. Plus le schéma de l'appelant est fermé, moins une sortie détournée a de place.
+
+---
+
 ## Tableau récapitulatif
 
 | Risque | Couvert | Résiduel | Priorité |
@@ -155,3 +165,4 @@ ce qu'une telle instance peut faire sur le système hôte.
 | Supply chain npm | ⚠️ versions non verrouillées | dépendances non auditées | Moyenne |
 | MCP tiers malveillant | ⚠️ non filtré | accès réseau MCP (mais chaque MCP tourne isolé côté mcp-services) | Haute |
 | MindWTR | ✅ résolu — service réseau mcp-services | — | — |
+| Contenu externe en automatique (injection) | ✅ externe-run : conteneur sans montage ni outil, compte dédié, contrôle à chaque appel | sortie trompée dans les limites du schéma | Moyenne |

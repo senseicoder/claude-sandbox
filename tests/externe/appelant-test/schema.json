@@ -1,0 +1,9 @@
+{
+  "type": "object",
+  "properties": {
+    "resume": {"type": "string", "minLength": 1, "maxLength": 300},
+    "categorie": {"type": "string", "enum": ["retour", "bogue", "question", "autre"]}
+  },
+  "required": ["resume", "categorie"],
+  "additionalProperties": false
+}

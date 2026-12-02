@@ -86,6 +86,51 @@ dépôt (`~/.config/claude-sandbox-infra/`, modèle `config/supervision.env.exem
 à créer et procédure : `docs/adr/ADR-007-supervision-lecture-seule.md`. Test :
 `./scripts/test-supervision.sh`.
 
+## Lanceur `externe-run` — contenu externe en automatique (ADR-008)
+
+Pour les **traitements automatiques** (cron, worker, script) qui reçoivent un contenu de
+tiers — message de joueur, mail reçu, page web, issue d'un inconnu. Ce n'est pas une session
+de travail : une consigne, des données, un schéma de sortie ; un objet JSON validé en retour.
+
+```bash
+scripts/externe-run --consigne consigne.md --donnees donnees.txt --schema sortie.schema.json \
+                    [--base dossier-faq/] [--delai 120] [--appelant <nom>]
+```
+
+Chaque appel tourne dans un conteneur éphémère **sans montage, sans outil, sans MCP, sans
+contexte**, compte Claude dédié, réseau interne avec l'API Anthropic pour seule sortie. Les
+données sont nettoyées (caractères invisibles) et placées entre délimiteurs à nonce
+aléatoire ; la FAQ éventuelle est incluse dans le prompt. Le lanceur impose deux champs de
+sortie : `injection` (alerte et code 6 : ne rien publier) et `faq_propositions` (écrites dans
+`claude/data/externe/faq-propositions.jsonl`, jamais appliquées).
+
+| Code | Sens |
+|------|------|
+| 0 | sortie validée sur stdout |
+| 2 | entrée invalide |
+| 3 | isolation en défaut — rien n'est envoyé |
+| 4 | délai dépassé |
+| 5 | sortie rejetée (non JSON, hors schéma) |
+| 6 | injection signalée — ne rien publier |
+| 7 | échec du modèle (authentification, quota) |
+
+Mise en place (une fois) :
+
+```bash
+# 1. Compte Claude dédié (jamais un profil Juiz) : sur l'hôte, connecté à ce compte
+claude setup-token          # copier le jeton affiché
+install -d -m 0700 /home/cedric/.config/claude-externe
+install -m 0600 /dev/null /home/cedric/.config/claude-externe/jeton   # puis y coller le jeton
+# 2. Image, réseau interne et proxy
+docker build -f docker/externe/Dockerfile -t claude-sandbox/externe:latest .
+docker compose -f docker/externe/compose.yml up -d
+# 3. Tests sans réseau, puis batterie d'injection sur le vrai modèle
+python3 -m unittest discover -s tests/externe -v
+python3 tests/externe/batterie_reelle.py --repetitions 3
+```
+
+Détail, contrôles d'isolation et alternatives écartées : `docs/adr/ADR-008-contenu-externe-automatique.md`.
+
 ## Architecture
 
 ```
@@ -93,14 +138,18 @@ claude-sandbox/
 ├── docker/
 │   ├── Dockerfile          # image claude, non privilégiée, read-only
 │   ├── compose.yml         # volumes, réseaux, caps, security opts
+│   ├── externe/            # lanceur externe-run (ADR-008) : image, point d'entrée, réseau + proxy
 │   └── egress-proxy/
 │       ├── Dockerfile      # squid minimal
 │       └── squid.conf      # ACL : uniquement api.anthropic.com
-├── docs/adr/                # décisions d'architecture (ADR-001 à ADR-006)
+├── docs/adr/                # décisions d'architecture (ADR-001 à ADR-008)
 ├── mcp/
 │   └── README.md
 ├── scripts/
-│   └── run.sh               # wrapper de lancement
+│   ├── run.sh               # wrapper de lancement
+│   ├── externe-run          # contenu externe en automatique (ADR-008)
+│   └── verifier-isolation-externe  # contrôle exécuté dans le conteneur à chaque appel
+├── tests/externe/           # tests sans réseau, modèle simulé, batterie d'injection
 └── CLAUDE.md                 # instructions pour Claude dans le conteneur
 ```
 

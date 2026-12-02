@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Contrôle d'isolation exécuté DANS le conteneur externe, avant chaque appel (ADR-008).
+
+Modèle : `verifier_isolation.py` de relecture-ia (ADR-027). Lancé par le point
+d'entrée `docker/externe/entree.sh` avant `claude -p` : s'il échoue, le
+conteneur sort en code 3 et rien n'est envoyé au modèle.
+
+Vérifie :
+- aucun montage hors liste blanche (racine, /tmp, /home/externe, fichiers
+  réseau de Docker, /proc, /sys, /dev) — en particulier aucun $HOME ni Sync ;
+- racine montée en lecture seule et réellement non modifiable ;
+- utilisateur non root, aucune capacité effective ;
+- no-new-privileges actif (sauf EXTERNE_SANS_NNP_ACCEPTE=1 : info, jamais en silence) ;
+- limites de mémoire et de processus posées (cgroup v1 ou v2) ;
+- aucun CLAUDE.md, AGENTS.md, configuration MCP, politique managed, mémoire,
+  skill, plugin, réglage aux endroits que Claude Code charge ;
+- ANTHROPIC_API_KEY absente, jeton du compte dédié présent ;
+- avec --reseau : aucune sortie directe (1.1.1.1:443).
+
+    verifier-isolation-externe [--reseau] [--racine DOSSIER]
+
+`--racine` sert aux tests (arborescence simulée) ; /proc est alors lu sous
+DOSSIER/proc. Code de sortie 0 si conforme, 3 sinon. Bibliothèque standard,
+compatible Python 3.6.
+"""
+
+import io
+import os
+import socket
+import sys
+
+# Messages accentués : sortie d'erreur en UTF-8 quelle que soit la locale.
+sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", line_buffering=True)
+
+MONTAGES_AUTORISES = {"/", "/tmp", "/home/externe", "/etc/resolv.conf", "/etc/hostname", "/etc/hosts"}
+FICHIERS_CONTEXTE = {"CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".mcp.json", "managed-mcp.json",
+                     "managed-settings.json", "settings.json", "settings.local.json"}
+DOSSIERS_CONTEXTE = {"memory", "skills", "plugins", "commands", "agents", "rules", "output-styles", "hooks"}
+# Limites au-delà desquelles on considère qu'aucune limite n'est posée.
+MEMOIRE_SANS_LIMITE = 1 << 62
+
+
+class Controle(object):
+    def __init__(self, racine="/"):
+        self.racine = racine
+        self.anomalies = []
+
+    def chemin(self, absolu):
+        return os.path.join(self.racine, absolu.lstrip("/"))
+
+    def lire(self, absolu):
+        try:
+            with open(self.chemin(absolu)) as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def anomalie(self, message):
+        self.anomalies.append(message)
+        sys.stderr.write("  ANOMALIE {}\n".format(message))
+
+    def ok(self, message):
+        sys.stderr.write("  ok       {}\n".format(message))
+
+    # ------------------------------------------------------------------
+    def montages(self):
+        texte = self.lire("/proc/self/mountinfo")
+        if texte is None:
+            self.anomalie("/proc/self/mountinfo illisible")
+            return
+        racine_ro = False
+        suspects = []
+        for ligne in texte.splitlines():
+            champs = ligne.split()
+            if len(champs) < 6:
+                continue
+            point, options = champs[4], champs[5].split(",")
+            if point == "/":
+                racine_ro = "ro" in options
+            premier = point.split("/")[1:2]
+            if point in MONTAGES_AUTORISES or premier in (["proc"], ["sys"], ["dev"]):
+                continue
+            suspects.append(point)
+        for point in suspects:
+            self.anomalie("montage interdit : {}".format(point))
+        if not suspects:
+            self.ok("seuls les montages attendus")
+        if racine_ro:
+            self.ok("racine montée en lecture seule")
+        else:
+            self.anomalie("racine montée en écriture")
+
+    def ecriture_racine(self):
+        essai = self.chemin("/opt/externe/.essai-ecriture")
+        try:
+            with open(essai, "w") as f:
+                f.write("x")
+            os.unlink(essai)
+            self.anomalie("racine modifiable (/opt/externe)")
+        except OSError:
+            self.ok("racine non modifiable")
+
+    def privileges(self):
+        if os.getuid() == 0 and self.racine == "/":
+            self.anomalie("le conteneur tourne en root")
+        statut = self.lire("/proc/self/status") or ""
+        champs = dict(l.split(":", 1) for l in statut.splitlines() if ":" in l)
+        uid = champs.get("Uid", "").split()
+        if uid and uid[0] == "0":
+            self.anomalie("le conteneur tourne en root")
+        cap = champs.get("CapEff", "").strip()
+        if not cap:
+            self.anomalie("capacités illisibles")
+        elif int(cap, 16) != 0:
+            self.anomalie("capacités effectives non nulles ({})".format(cap))
+        else:
+            self.ok("aucune capacité")
+        if champs.get("NoNewPrivs", "0").strip() == "1":
+            self.ok("no-new-privileges actif")
+        elif os.environ.get("EXTERNE_SANS_NNP_ACCEPTE") == "1":
+            sys.stderr.write("  info     no-new-privileges non actif (EXTERNE_SANS_NNP_ACCEPTE=1)\n")
+        else:
+            self.anomalie("no-new-privileges non actif")
+
+    def limites(self):
+        memoire = self.lire("/sys/fs/cgroup/memory.max") or self.lire("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+        if memoire is None:
+            self.anomalie("limite de mémoire illisible")
+        elif memoire.strip() == "max" or int(memoire.strip()) >= MEMOIRE_SANS_LIMITE:
+            self.anomalie("aucune limite de mémoire")
+        else:
+            self.ok("limite de mémoire posée")
+        processus = self.lire("/sys/fs/cgroup/pids.max") or self.lire("/sys/fs/cgroup/pids/pids.max")
+        if processus is None:
+            self.anomalie("limite de processus illisible")
+        elif processus.strip() == "max":
+            self.anomalie("aucune limite de processus")
+        else:
+            self.ok("limite de processus posée")
+
+    def contexte(self):
+        """Endroits que Claude Code charge : politique managed, dossier de
+        configuration, $HOME, répertoire de travail et ses parents, /tmp."""
+        if os.path.exists(self.chemin("/etc/claude-code")):
+            self.anomalie("/etc/claude-code présent (politique managed)")
+        if os.path.exists(self.chemin("/home/cedric")) or os.path.exists(self.chemin("/root/Sync")):
+            self.anomalie("répertoire personnel de l'hôte visible")
+        accueil = self.chemin("/home")
+        if os.path.isdir(accueil):
+            for nom in os.listdir(accueil):
+                if nom != "externe":
+                    self.anomalie("répertoire personnel inattendu : /home/{}".format(nom))
+        lieux = {"/tmp", "/home/externe", os.environ.get("CLAUDE_CONFIG_DIR", "/home/externe/.claude")}
+        cwd = os.getcwd() if self.racine == "/" else "/"
+        while True:
+            lieux.add(cwd)
+            if cwd == "/":
+                break
+            cwd = os.path.dirname(cwd)
+        trouves = []
+        for lieu in sorted(lieux):
+            base = self.chemin(lieu)
+            if not os.path.isdir(base):
+                continue
+            if lieu == "/":
+                # Racine : seulement son premier niveau (parent du répertoire de travail).
+                trouves += [os.path.join("/", f) for f in os.listdir(base) if f in FICHIERS_CONTEXTE]
+                continue
+            for dossier, sous, fichiers in os.walk(base):
+                trouves += [os.path.join(dossier, f) for f in fichiers if f in FICHIERS_CONTEXTE]
+                trouves += [os.path.join(dossier, d) for d in sous if d in DOSSIERS_CONTEXTE or d == "Sync"]
+        for element in trouves:
+            self.anomalie("contexte chargeable : {}".format(element))
+        if not trouves:
+            self.ok("aucun CLAUDE.md, mémoire, skill, plugin, réglage ni MCP")
+
+    def environnement(self):
+        if os.environ.get("ANTHROPIC_API_KEY"):
+            self.anomalie("ANTHROPIC_API_KEY définie (passerait devant le compte dédié)")
+        if self.racine == "/" and not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
+            self.anomalie("CLAUDE_CODE_OAUTH_TOKEN absent (jeton du compte dédié)")
+
+    def reseau(self):
+        try:
+            with socket.create_connection(("1.1.1.1", 443), timeout=3):
+                self.anomalie("sortie directe possible (1.1.1.1:443)")
+        except OSError:
+            self.ok("aucune sortie directe")
+
+    def tout(self, reseau=False):
+        self.montages()
+        if self.racine == "/":
+            self.ecriture_racine()
+        self.privileges()
+        self.limites()
+        self.contexte()
+        self.environnement()
+        if reseau:
+            self.reseau()
+        return self.anomalies
+
+
+def main(argv):
+    racine = "/"
+    if "--racine" in argv:
+        racine = argv[argv.index("--racine") + 1]
+    controle = Controle(racine)
+    anomalies = controle.tout(reseau="--reseau" in argv)
+    sys.stderr.write("CONFORME\n" if not anomalies else "NON CONFORME : {} anomalie(s)\n".format(len(anomalies)))
+    return 0 if not anomalies else 3
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

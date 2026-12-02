@@ -1,0 +1,39 @@
+# Infrastructure permanente du lanceur externe-run (ADR-008) : réseau interne
+# et proxy de sortie. Les appels eux-mêmes sont des conteneurs éphémères
+# lancés par scripts/externe-run (docker run --rm), jamais par ce fichier.
+#
+#   docker compose -f docker/externe/compose.yml up -d
+#
+# Réseau distinct de mcp-sandbox-net (ADR-001) : le conteneur externe ne doit
+# joindre aucun service MCP, seulement l'API Anthropic par son propre proxy.
+name: claude-externe
+
+networks:
+  claude-externe-net:
+    name: claude-externe-net
+    # Aucune route vers Internet ni vers l'hôte : seule sortie, le proxy.
+    internal: true
+  claude-externe-sortie:
+    name: claude-externe-sortie
+    driver: bridge
+
+services:
+  proxy:
+    build:
+      context: ../egress-proxy
+      dockerfile: Dockerfile
+    # Même image et même ACL que la variante générale (api.anthropic.com et
+    # domaines OAuth seulement, CONNECT 443) — une instance à part.
+    image: claude-sandbox/egress-proxy:latest
+    container_name: claude-externe-proxy
+    read_only: true
+    tmpfs:
+      - /var/spool/squid:size=16m,mode=1777
+      - /var/log/squid:size=8m,mode=1777
+      - /run:size=4m,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    user: "13:13"
+    networks: [claude-externe-net, claude-externe-sortie]
+    # Permanent : chaque appel en a besoin, externe-run refuse de partir s'il est arrêté.
+    restart: unless-stopped
