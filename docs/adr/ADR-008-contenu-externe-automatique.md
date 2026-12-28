@@ -1,6 +1,6 @@
 # ADR-008 — Contenu externe en automatique : un lanceur, un Claude isolé au minimum de droits
 
-- **Statut** : Proposé — à valider par Cédric
+- **Statut** : Accepté (Cédric, 28/12/2026)
 - **Date** : 2026-12-02
 - **Origine** : issue #8 (demande de Cédric du 2026-11-28)
 - **S'appuie sur** : ADR-001 (réseau interne, proxy de sortie) ; relecture-ia ADR-027 (worker Claude en conteneur, compte dédié, `--safe-mode`, contrôle d'isolation), ADR-038 (nettoyage des caractères invisibles), ADR-039 (signalement d'injection par le modèle, alerte)
